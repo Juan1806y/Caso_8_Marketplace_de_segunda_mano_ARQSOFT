@@ -1,0 +1,516 @@
+openapi: 3.1.0
+info:
+  title: API del marketplace de segunda mano · flujo "marcar un artículo como vendido"
+  version: 1.0.0
+  summary: Contrato del flujo principal del Grupo 8 (Arquitectura de Software, UFPS 2026-II)
+  description: |
+    Este contrato cubre solo el flujo principal del caso (`docs/flujo-marcar-vendido.md`):
+    el comprador busca un artículo, lo revisa y le escribe al vendedor; el vendedor lo
+    marca como vendido y, si se equivocó, lo reactiva. La venta y la entrega ocurren en
+    persona: la plataforma no cobra ni despacha nada.
+
+    **Lo que conviene saber antes de llamar cualquier operación**
+
+    - **Dos servidores.** Las operaciones de artículos las atiende el backend. La de
+      conversaciones la atiende el servicio de chat, que es una unidad aparte; por eso
+      esa ruta declara su propio servidor. El mismo token sirve en los dos.
+    - **Sesión.** Buscar y ver un artículo no piden sesión. Todo lo demás pide el token
+      de sesión en `Authorization: Bearer <token>`. Quién es el usuario sale siempre del
+      token, nunca de un parámetro.
+    - **Estados de una publicación.** `en_revision` (recién creada o editada, todavía no
+      aprobada), `activa` (visible y en la búsqueda), `vendida` (el vendedor la marcó) y
+      `retirada` (la retiró un moderador).
+    - **La búsqueda es una copia que va un poco atrasada.** Un artículo marcado como
+      vendido sale de los resultados en 5 segundos o menos (p95) y nunca aparece pasado
+      1 minuto. En ese intervalo la búsqueda puede mostrar algo que ya se vendió. El
+      estado de `GET /articulos/{id}` y de `GET /mis-publicaciones` sí está al día.
+    - **Errores.** Todos tienen la misma forma (`Error`): un `codigo` fijo para que el
+      programa decida y un `mensaje` para mostrar. Un 4xx significa que hay que corregir
+      la petición antes de reenviarla; un 503 se puede reintentar.
+    - **Lo ajeno no existe.** Si alguien pide algo que no es suyo, la respuesta es 404,
+      la misma que si no existiera.
+
+    **Supuestos del equipo.** El caso no define cómo se inicia sesión ni el formato de
+    los errores; el token y el esquema `Error` son propuestas nuestras.
+
+servers:
+  - url: https://api.marketplace.example/v1
+    description: Backend (catálogo y búsqueda)
+
+tags:
+  - name: Comprador
+    description: Lo que hace quien busca un artículo
+  - name: Vendedor
+    description: Lo que hace quien publicó el artículo
+
+paths:
+  /articulos:
+    get:
+      tags: [Comprador]
+      operationId: buscarArticulos
+      summary: Busca artículos activos
+      description: |
+        Devuelve una página de 20 artículos activos que cumplen el texto y los filtros.
+        No pide sesión.
+
+        **Atraso de los resultados.** La búsqueda lee una copia del inventario. Un
+        artículo vendido puede seguir apareciendo hasta 5 segundos (p95) después de la
+        venta, y nunca más de 1 minuto. Si alguien le escribe al vendedor en ese
+        intervalo, `POST /articulos/{id}/conversaciones` responde 409.
+
+        **Si el buscador no está disponible.** La API responde por una vía reducida y lo
+        dice con `limitado: true`: en ese caso se ignoran `q` y `orden`, solo se aplican
+        `categoria`, `zona`, `precioMin` y `precioMax`, y el orden es por recencia. Si
+        tampoco esa vía responde, la respuesta es 503. La API nunca devuelve una lista
+        vacía por una falla: una lista vacía con 200 siempre significa "no hay artículos
+        así".
+
+        Repetir la petición no cambia nada.
+      security: []
+      parameters:
+        - name: q
+          in: query
+          description: Texto libre, por ejemplo "escritorio madera".
+          schema: { type: string, maxLength: 100 }
+        - name: categoria
+          in: query
+          schema: { $ref: "#/components/schemas/Categoria" }
+        - name: zona
+          in: query
+          description: Zona de la ciudad, por ejemplo "norte".
+          schema: { type: string }
+        - name: precioMin
+          in: query
+          description: En pesos colombianos.
+          schema: { type: integer, minimum: 0 }
+        - name: precioMax
+          in: query
+          description: En pesos colombianos. No puede ser menor que precioMin.
+          schema: { type: integer, minimum: 0 }
+        - name: condicion
+          in: query
+          description: Estado físico del artículo.
+          schema: { $ref: "#/components/schemas/Condicion" }
+        - name: orden
+          in: query
+          schema: { type: string, enum: [relevancia, recencia], default: relevancia }
+        - name: pagina
+          in: query
+          schema: { type: integer, minimum: 1, default: 1 }
+      responses:
+        "200":
+          description: Página de resultados. Puede venir vacía si nada cumple los filtros.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ResultadoBusqueda" }
+              example:
+                limitado: false
+                pagina: 1
+                hayMas: false
+                resultados:
+                  - id: art_8f2c
+                    titulo: Escritorio de madera
+                    precio: 250000
+                    categoria: muebles
+                    zona: norte
+                    condicion: usado_buen_estado
+                    miniatura: https://img.marketplace.example/art_8f2c/1-mini.webp
+                    publicadoEn: "2026-11-28T15:04:00-05:00"
+        "400":
+          description: Un filtro no es válido (por ejemplo, precioMax menor que precioMin).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example: { codigo: FILTRO_INVALIDO, mensaje: "precioMax no puede ser menor que precioMin" }
+        "503":
+          description: La búsqueda no puede responder ni por la vía reducida. Se puede reintentar.
+          headers:
+            Retry-After:
+              description: Segundos que conviene esperar antes de reintentar.
+              schema: { type: integer }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example: { codigo: BUSQUEDA_NO_DISPONIBLE, mensaje: "No pudimos buscar en este momento. Intenta de nuevo." }
+
+  /articulos/{id}:
+    parameters:
+      - $ref: "#/components/parameters/ArticuloId"
+    get:
+      tags: [Comprador]
+      operationId: verArticulo
+      summary: Muestra la ficha de un artículo
+      description: |
+        Devuelve la ficha con el estado al día (no pasa por la copia de la búsqueda).
+        No pide sesión.
+
+        Un artículo `vendida` sí se puede consultar: responde 200 con ese estado, para
+        que quien llegó tarde sepa que ya se vendió. Un artículo `en_revision` o
+        `retirada` responde 404, salvo para su vendedor.
+
+        Las fotos son variantes reducidas para móvil; la API nunca entrega la imagen
+        original que subió el vendedor.
+
+        Repetir la petición no cambia nada.
+      security:
+        - {}
+        - sesion: []
+      responses:
+        "200":
+          description: La ficha del artículo.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Articulo" }
+        "404": { $ref: "#/components/responses/NoEncontrado" }
+
+  /articulos/{id}/conversaciones:
+    servers:
+      - url: https://chat.marketplace.example/v1
+        description: Servicio de chat (unidad aparte del backend)
+    parameters:
+      - $ref: "#/components/parameters/ArticuloId"
+    post:
+      tags: [Comprador]
+      operationId: escribirAlVendedor
+      summary: Le escribe al vendedor sobre un artículo
+      description: |
+        Guarda un mensaje del comprador para el vendedor del artículo. Si el comprador
+        todavía no tiene conversación sobre ese artículo, la crea; si ya la tiene, el
+        mensaje se agrega a la misma (hay una sola conversación por comprador y
+        artículo).
+
+        **Qué promete el 201.** Que el mensaje quedó guardado y no se pierde. No promete
+        que el vendedor ya lo leyó ni que ya fue avisado: si el vendedor no está
+        conectado, el aviso sale después, por push o correo.
+
+        **Regla de negocio: no se le escribe a un artículo vendido.** Aplica cuando el
+        artículo está en estado `vendida`. Puede pasar aunque la búsqueda lo acabe de
+        mostrar, porque los resultados tardan hasta 5 segundos (p95) en retirar un
+        vendido. La API responde 409 con el código `ARTICULO_VENDIDO` y no guarda el
+        mensaje. Lo que sigue para el comprador es volver a buscar.
+
+        **Si la petición llega dos veces.** La aplicación genera un UUID por cada mensaje
+        y lo manda en `Idempotency-Key`. Si llega otra petición con la misma clave, el
+        servicio no guarda otro mensaje: responde lo mismo que respondió la primera vez.
+        Por eso, si no llega respuesta, se puede reenviar con la misma clave.
+      security:
+        - sesion: []
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: UUID que genera la aplicación del comprador, uno por mensaje.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [texto]
+              properties:
+                texto:
+                  type: string
+                  minLength: 1
+                  maxLength: 1000
+            example: { texto: "Hola, ¿el escritorio sigue disponible? ¿Lo dejas en 220.000?" }
+      responses:
+        "201":
+          description: El mensaje quedó guardado.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MensajeGuardado" }
+              example:
+                conversacionId: conv_31b7
+                mensajeId: msg_90aa
+                articuloId: art_8f2c
+                guardadoEn: "2026-11-30T18:02:11-05:00"
+        "400":
+          description: El texto está vacío, pasa de 1.000 caracteres o falta Idempotency-Key.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example: { codigo: MENSAJE_INVALIDO, mensaje: "El mensaje no puede estar vacío" }
+        "401": { $ref: "#/components/responses/SinSesion" }
+        "404": { $ref: "#/components/responses/NoEncontrado" }
+        "409":
+          description: El artículo ya se vendió. El mensaje no se guardó.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example: { codigo: ARTICULO_VENDIDO, mensaje: "Este artículo ya se vendió" }
+        "422":
+          description: El artículo es de quien escribe. Nadie se escribe a sí mismo.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example: { codigo: ARTICULO_PROPIO, mensaje: "No puedes escribirte por tu propio artículo" }
+
+  /articulos/{id}/venta:
+    parameters:
+      - $ref: "#/components/parameters/ArticuloId"
+    post:
+      tags: [Vendedor]
+      operationId: marcarVendido
+      summary: Marca el artículo como vendido
+      description: |
+        Registra que el vendedor vendió el artículo. No lleva cuerpo: "vendido" es una
+        declaración del vendedor, y la plataforma no sabe a quién ni por cuánto.
+
+        **Qué promete el 200.** Que el artículo quedó en estado `vendida`. Lo demás
+        ocurre después y esta respuesta no lo espera: el artículo sale de la búsqueda en
+        5 segundos o menos (p95), las conversaciones de los demás interesados se cierran
+        y a ellos se les avisa que ya se vendió. Ese aviso no se puede retirar.
+
+        **Regla de negocio: solo el vendedor marca vendido, y solo una publicación
+        activa.** Si quien llama no es el vendedor del artículo, la API responde 404,
+        igual que si el artículo no existiera. Si el artículo está `en_revision` o
+        `retirada`, responde 409 con el código `PUBLICACION_NO_ACTIVA` y no cambia nada.
+
+        **Si la petición llega dos veces.** Es la operación más delicada del flujo,
+        porque dispara los avisos. No necesita clave: si el artículo ya está `vendida`,
+        la API responde el mismo 200, con el mismo `vendidoEn` y la misma `version`, y
+        no vuelve a cerrar conversaciones ni a avisar. Si no llega respuesta, se puede
+        reenviar sin riesgo.
+
+        Para deshacerlo: `DELETE /articulos/{id}/venta`.
+      security:
+        - sesion: []
+      responses:
+        "200":
+          description: El artículo quedó marcado como vendido (o ya lo estaba).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EstadoPublicacion" }
+              example:
+                articuloId: art_8f2c
+                estado: vendida
+                version: 4
+                vendidoEn: "2026-11-30T18:20:45-05:00"
+        "401": { $ref: "#/components/responses/SinSesion" }
+        "404": { $ref: "#/components/responses/NoEncontrado" }
+        "409":
+          description: La publicación está en revisión o fue retirada por un moderador.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example:
+                codigo: PUBLICACION_NO_ACTIVA
+                mensaje: "Solo se puede marcar como vendida una publicación activa"
+                detalle: { estado: en_revision }
+    delete:
+      tags: [Vendedor]
+      operationId: reactivarArticulo
+      summary: Deshace la venta y reactiva el artículo
+      description: |
+        Para cuando el vendedor marcó vendido por error o la venta no se dio. El
+        artículo vuelve a `activa` y a la búsqueda. No tiene plazo.
+
+        **Qué no deshace.** Las conversaciones que se cerraron no se reabren (cada
+        comprador puede escribir de nuevo) y el aviso de "ya se vendió" que recibieron
+        los interesados no se retira.
+
+        Solo el vendedor del artículo puede hacerlo; a cualquier otro la API le responde
+        404. Si el artículo está `en_revision` o `retirada`, responde 409.
+
+        **Si la petición llega dos veces.** Si el artículo ya está `activa`, la API
+        responde el mismo 200 y no cambia nada.
+      security:
+        - sesion: []
+      responses:
+        "200":
+          description: El artículo quedó activo (o ya lo estaba).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EstadoPublicacion" }
+              example:
+                articuloId: art_8f2c
+                estado: activa
+                version: 5
+        "401": { $ref: "#/components/responses/SinSesion" }
+        "404": { $ref: "#/components/responses/NoEncontrado" }
+        "409":
+          description: La publicación está en revisión o fue retirada; no hay venta que deshacer.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example:
+                codigo: PUBLICACION_NO_VENDIDA
+                mensaje: "Esta publicación no está vendida"
+                detalle: { estado: retirada }
+
+  /mis-publicaciones:
+    get:
+      tags: [Vendedor]
+      operationId: verMisPublicaciones
+      summary: Lista las publicaciones de quien tiene la sesión
+      description: |
+        Es una vista para el vendedor: sus artículos con el estado al día, incluidos los
+        que la búsqueda no muestra (`en_revision`, `vendida`, `retirada`). Sirve para
+        encontrar el artículo que se va a marcar como vendido y para comprobar cómo
+        quedó. De quién son las publicaciones sale del token; no hay forma de pedir las
+        de otra persona.
+
+        Repetir la petición no cambia nada.
+      security:
+        - sesion: []
+      parameters:
+        - name: estado
+          in: query
+          description: Si se omite, devuelve todas.
+          schema: { $ref: "#/components/schemas/Estado" }
+      responses:
+        "200":
+          description: Las publicaciones del vendedor, de la más reciente a la más antigua.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [publicaciones]
+                properties:
+                  publicaciones:
+                    type: array
+                    items: { $ref: "#/components/schemas/EstadoPublicacion" }
+        "401": { $ref: "#/components/responses/SinSesion" }
+
+components:
+  securitySchemes:
+    sesion:
+      type: http
+      scheme: bearer
+      description: Token de sesión del usuario. De ahí sale quién hace la petición.
+
+  parameters:
+    ArticuloId:
+      name: id
+      in: path
+      required: true
+      description: Identificador del artículo, el `id` que devuelve la búsqueda.
+      schema: { type: string }
+
+  responses:
+    SinSesion:
+      description: Falta el token de sesión o ya venció.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example: { codigo: SIN_SESION, mensaje: "Inicia sesión para continuar" }
+    NoEncontrado:
+      description: El artículo no existe, no es visible o no es de quien lo pide.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example: { codigo: NO_ENCONTRADO, mensaje: "No encontramos ese artículo" }
+
+  schemas:
+    Categoria:
+      type: string
+      enum: [muebles, tecnologia, bicicletas, ropa, otros]
+    Condicion:
+      type: string
+      description: Estado físico del artículo.
+      enum: [nuevo, usado_buen_estado, usado_con_detalles]
+    Estado:
+      type: string
+      description: Estado de la publicación.
+      enum: [en_revision, activa, vendida, retirada]
+
+    ArticuloResumen:
+      type: object
+      description: Lo que cabe en una tarjeta de resultados.
+      required: [id, titulo, precio, categoria, zona, condicion, publicadoEn]
+      properties:
+        id: { type: string }
+        titulo: { type: string }
+        precio: { type: integer, description: En pesos colombianos. }
+        categoria: { $ref: "#/components/schemas/Categoria" }
+        zona: { type: string }
+        condicion: { $ref: "#/components/schemas/Condicion" }
+        miniatura: { type: string, format: uri }
+        publicadoEn: { type: string, format: date-time }
+
+    ResultadoBusqueda:
+      type: object
+      required: [resultados, limitado, pagina, hayMas]
+      properties:
+        resultados:
+          type: array
+          maxItems: 20
+          items: { $ref: "#/components/schemas/ArticuloResumen" }
+        limitado:
+          type: boolean
+          description: >
+            true si el buscador no estaba disponible y la respuesta salió por la vía
+            reducida, sin texto libre ni relevancia. La aplicación debe avisarlo.
+        pagina: { type: integer }
+        hayMas: { type: boolean, description: Si hay una página siguiente. }
+
+    Articulo:
+      type: object
+      required: [id, titulo, precio, categoria, zona, condicion, estado, version, vendedor, fotos, publicadoEn]
+      properties:
+        id: { type: string }
+        titulo: { type: string }
+        descripcion: { type: string }
+        precio: { type: integer, description: En pesos colombianos. }
+        categoria: { $ref: "#/components/schemas/Categoria" }
+        zona: { type: string }
+        condicion: { $ref: "#/components/schemas/Condicion" }
+        estado: { $ref: "#/components/schemas/Estado" }
+        version:
+          type: integer
+          description: Sube en 1 con cada cambio del artículo.
+        vendedor:
+          type: object
+          required: [id, nombre]
+          properties:
+            id: { type: string }
+            nombre: { type: string }
+        fotos:
+          type: array
+          minItems: 3
+          maxItems: 10
+          items: { type: string, format: uri }
+        publicadoEn: { type: string, format: date-time }
+
+    EstadoPublicacion:
+      type: object
+      description: Una publicación vista por su vendedor.
+      required: [articuloId, estado, version]
+      properties:
+        articuloId: { type: string }
+        titulo: { type: string }
+        precio: { type: integer }
+        estado: { $ref: "#/components/schemas/Estado" }
+        version:
+          type: integer
+          description: Sube en 1 con cada cambio. Una petición repetida no la cambia.
+        vendidoEn:
+          type: string
+          format: date-time
+          description: Solo viene cuando el estado es vendida.
+
+    MensajeGuardado:
+      type: object
+      required: [conversacionId, mensajeId, articuloId, guardadoEn]
+      properties:
+        conversacionId: { type: string }
+        mensajeId: { type: string }
+        articuloId: { type: string }
+        guardadoEn: { type: string, format: date-time }
+
+    Error:
+      type: object
+      description: Forma única de todos los errores de la API.
+      required: [codigo, mensaje]
+      properties:
+        codigo:
+          type: string
+          description: Código fijo, en mayúsculas, para que el programa decida qué hacer.
+          examples: [ARTICULO_VENDIDO]
+        mensaje:
+          type: string
+          description: Texto para mostrarle a la persona.
+        detalle:
+          type: object
+          description: Datos adicionales del error, cuando los hay.
