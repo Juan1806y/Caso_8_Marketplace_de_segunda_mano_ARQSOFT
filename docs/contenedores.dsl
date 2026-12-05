@@ -22,7 +22,7 @@ workspace "Marketplace de segunda mano" {
     comprador -> backend "Busca, guarda favoritos, califica y reporta" "HTTPS, síncrono"
     moderador -> backend "Revisa la cola priorizada y dicta retiros y sanciones" "HTTPS, síncrono"
     vendedor -> chat "Conversa con los interesados" "WebSocket"
-    comprador -> chat "Conversa con el vendedor" "WebSocket" "EscenarioQA3"
+    comprador -> chat "Le escribe al vendedor (contrato en docs/openapi.yaml) y conversa" "HTTPS para enviar, WebSocket para recibir" "EscenarioQA3"
     moderador -> chat "Lee una conversación solo con reporte de por medio" "HTTPS, síncrono"
 
     backend -> db "Estado y outbox en una misma transacción" "SQL, síncrono"
