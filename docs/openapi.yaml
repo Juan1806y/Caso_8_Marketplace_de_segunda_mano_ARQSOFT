@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: API del marketplace de segunda mano · flujo "marcar un artículo como vendido"
-  version: 1.0.0
+  version: 1.1.0
   summary: Contrato del flujo principal del Grupo 8 (Arquitectura de Software, UFPS 2026-II)
   description: |
     Este contrato cubre solo el flujo principal del caso (`docs/flujo-marcar-vendido.md`):
@@ -65,6 +65,14 @@ paths:
         vacía por una falla: una lista vacía con 200 siempre significa "no hay artículos
         así".
 
+        **Para ver más resultados o buscar una alternativa.** Los resultados vienen en
+        el orden pedido: el primero es el que mejor cumple. Si `hayMas` es true, la
+        página siguiente se pide con `pagina` más 1. No hay un filtro para excluir un
+        artículo: si uno resultó vendido (409 al escribirle), se repite la misma
+        búsqueda y se descarta ese `id` de la lista, porque puede seguir apareciendo
+        durante el atraso de arriba. El siguiente resultado de la misma página es la
+        alternativa más parecida; no hace falta pasar de página.
+
         Repetir la petición no cambia nada.
       security: []
       parameters:
@@ -74,6 +82,10 @@ paths:
           schema: { type: string, maxLength: 100 }
         - name: categoria
           in: query
+          description: |
+            Opcional. Si se omite, `q` busca en todas las categorías; si no hay
+            certeza de cuál es, es mejor omitirla que adivinarla, porque un artículo
+            solo aparece en la categoría que eligió su vendedor.
           schema: { $ref: "#/components/schemas/Categoria" }
         - name: zona
           in: query
@@ -192,7 +204,18 @@ paths:
         **Si la petición llega dos veces.** La aplicación genera un UUID por cada mensaje
         y lo manda en `Idempotency-Key`. Si llega otra petición con la misma clave, el
         servicio no guarda otro mensaje: responde lo mismo que respondió la primera vez.
-        Por eso, si no llega respuesta, se puede reenviar con la misma clave.
+        El servicio recuerda cada clave durante 24 horas.
+
+        **Si no llega respuesta.** No se sabe si el mensaje se guardó. Se reenvía la
+        misma petición con la misma clave, y la respuesta del reintento dice qué pasó:
+
+        - 201: el mensaje está guardado una sola vez, sea porque el primer intento sí
+          llegó o porque se guardó ahora.
+        - 409 `ARTICULO_VENDIDO`: el primer intento no se guardó. Si se hubiera
+          guardado, el reintento habría devuelto su 201 aunque el artículo se vendiera
+          después. El vendedor no recibió nada.
+
+        Un mensaje para otro artículo es un mensaje nuevo y lleva una clave nueva.
       security:
         - sesion: []
       parameters:
@@ -405,6 +428,11 @@ components:
   schemas:
     Categoria:
       type: string
+      description: |
+        La elige el vendedor al publicar. `muebles`: escritorios, sillas, camas, mesas.
+        `tecnologia`: celulares, computadores, consolas. `bicicletas`: bicicletas y sus
+        repuestos. `ropa`: ropa, calzado y accesorios. `otros`: lo que no cabe en las
+        anteriores.
       enum: [muebles, tecnologia, bicicletas, ropa, otros]
     Condicion:
       type: string
