@@ -14,7 +14,7 @@ Escribimos qué viaja por la flecha entre quien usa el sistema y la API: el cont
 | [docs/prueba-contrato.md](docs/prueba-contrato.md) | La tarea, la respuesta del agente y los tres cambios que llevaron el contrato de la versión 1.0.0 a la 1.1.0 |
 | [docs/cierre.md](docs/cierre.md) | La decisión que tomaríamos distinto (ADR-001) y el atajo que queda (ADR-003) |
 
-**Video del examen final:** PENDIENTE (enlace de YouTube, video oculto)
+**Video del examen final:** https://www.youtube.com/watch?v=yh5_ZKNdgtE 
 
 | Integrante | Código | Parte del video | En el repositorio |
 |---|---|---|---|
